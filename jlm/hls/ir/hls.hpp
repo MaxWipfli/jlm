@@ -1027,13 +1027,27 @@ public:
   std::string
   debug_string() const override
   {
-    // FIXME(mwipfli): Maybe this needs to change if we start using address queues with different
-    // configurations.
+    std::string append = "HLS_ADDR_QUEUE";
+
+    switch (config.type)
+    {
+      case AddressQueueConfig::Type::None:
+        append += "_NONE";
+        break;
+      case AddressQueueConfig::Type::Exact:
+        append += "_EXACT_";
+        append += std::to_string(config.capacity);
+        break;
+      default:
+          throw std::logic_error("Unreachable");
+    }
+
     if (combinatorial)
     {
-      return "HLS_ADDR_QUEUE_COMB_" + argument(narguments() - 1)->debug_string();
+      append += "_COMB";
     }
-    return "HLS_ADDR_QUEUE_" + argument(narguments() - 1)->debug_string();
+
+    return append;
   }
 
   [[nodiscard]] std::unique_ptr<Operation>
