@@ -354,7 +354,8 @@ JhlsCommandGraphGenerator::GenerateCommandGraph(const JhlsCommandLineOptions & c
     *commandGraph,
     dynamic_cast<LlvmOptCommand *>(&m2r2.GetCommand())->OutputFile(),
     tmp_folder.to_str(),
-    commandLineOptions.UseCirct_);
+    commandLineOptions.UseCirct_,
+    commandLineOptions.AddrQueue_);
   m2r2.AddEdge(hls);
 
   if (!commandLineOptions.GenerateFirrtl_) {

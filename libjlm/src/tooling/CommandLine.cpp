@@ -108,6 +108,7 @@ JlmHlsCommandLineOptions::Reset() noexcept
   HlsFunction_ = "";
   ExtractHlsFunction_ = false;
   UseCirct_ = false;
+  AddrQueue_ = "exact:4";
 }
 
 void
@@ -640,6 +641,12 @@ JlmHlsCommandLineParser::ParseCommandLineArguments(int argc, char ** argv)
     cl::Prefix,
     cl::desc("Use CIRCT to generate FIRRTL"));
 
+  cl::opt<std::string> addrQueue(
+    "addrq",
+    cl::init("exact:4"),
+    cl::desc("Address queue configuration (e.g. none, exact:<depth>)"),
+    cl::value_desc("spec"));
+
   cl::opt<JlmHlsCommandLineOptions::OutputFormat> format(
     cl::values(
       clEnumValN(
@@ -665,6 +672,7 @@ JlmHlsCommandLineParser::ParseCommandLineArguments(int argc, char ** argv)
   CommandLineOptions_.OutputFolder_ = outputFolder;
   CommandLineOptions_.ExtractHlsFunction_ = extractHlsFunction;
   CommandLineOptions_.UseCirct_ = useCirct;
+  CommandLineOptions_.AddrQueue_ = addrQueue;
   CommandLineOptions_.OutputFormat_ = format;
 
   return CommandLineOptions_;
@@ -825,6 +833,12 @@ JhlsCommandLineParser::ParseCommandLineArguments(int argc, char **argv)
     cl::Prefix,
     cl::desc("Use CIRCT to generate FIRRTL"));
 
+  cl::opt<std::string> addrQueue(
+    "addrq",
+    cl::init("exact:4"),
+    cl::desc("Address queue configuration (e.g. none, exact:<depth>)"),
+    cl::value_desc("spec"));
+
   cl::ParseCommandLineOptions(argc, argv);
 
   /* Process parsed options */
@@ -904,6 +918,7 @@ JhlsCommandLineParser::ParseCommandLineArguments(int argc, char **argv)
   CommandLineOptions_.Md_ = mD;
   CommandLineOptions_.GenerateFirrtl_ = generateFirrtl;
   CommandLineOptions_.UseCirct_ = useCirct;
+  CommandLineOptions_.AddrQueue_ = addrQueue;
 
   for (auto & inputFile : inputFiles) {
     if (IsObjectFile(inputFile)) {

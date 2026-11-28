@@ -84,9 +84,11 @@ main(int argc, char ** argv)
 		return 0;
 	}
 
+	auto addrQueueConfig = jlm::hls::AddrQueueConfig::Parse(commandLineOptions.AddrQueue_);
+
 	if (commandLineOptions.OutputFormat_ == jlm::JlmHlsCommandLineOptions::OutputFormat::Firrtl) {
         jlm::hls::rvsdg2ref(*rvsdgModule, commandLineOptions.OutputFolder_.path() + "/jlm_hls_ref.ll");
-        jlm::hls::rvsdg2rhls(*rvsdgModule);
+        jlm::hls::rvsdg2rhls(*rvsdgModule, addrQueueConfig);
 
 		std::string output;
 		if (commandLineOptions.UseCirct_) {
@@ -110,7 +112,7 @@ main(int argc, char ** argv)
                 jhls.run(*rvsdgModule),
       commandLineOptions.OutputFolder_.path() + "/jlm_hls.json");
 	} else if (commandLineOptions.OutputFormat_ == jlm::JlmHlsCommandLineOptions::OutputFormat::Dot) {
-		jlm::hls::rvsdg2rhls(*rvsdgModule);
+		jlm::hls::rvsdg2rhls(*rvsdgModule, addrQueueConfig);
 
 		jlm::hls::DotHLS dhls;
 		stringToFile(

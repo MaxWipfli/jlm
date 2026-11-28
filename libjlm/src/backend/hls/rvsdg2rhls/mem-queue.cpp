@@ -17,10 +17,10 @@
 #include <deque>
 
 void
-jlm::hls::mem_queue(jlm::RvsdgModule &rm) {
+jlm::hls::mem_queue(jlm::RvsdgModule &rm, const AddrQueueConfig &config) {
     auto &graph = rm.Rvsdg();
     auto root = graph.root();
-    mem_queue(root);
+    mem_queue(root, config);
 }
 
 void
@@ -307,7 +307,7 @@ jive::output * separate_load_edge(
     }
 }
 
-jive::output * process_loops(jive::output * state_edge){
+jive::output * process_loops(jive::output * state_edge, const jlm::hls::AddrQueueConfig &config){
     while (true){
         // each iteration should update state_edge
         assert(state_edge->nusers() == 1);
@@ -322,7 +322,7 @@ jive::output * process_loops(jive::output * state_edge){
             if (br && !br->loop) {
                 // start of gamma
                 for (size_t i = 0; i < sn->noutputs(); ++i) {
-                    state_edge = process_loops(sn->output(i));
+                    state_edge = process_loops(sn->output(i), config);
                 }
             } else if (dynamic_cast<const jlm::hls::mux_op *>(op)) {
                 // end of gamma
@@ -381,7 +381,7 @@ jive::output * process_loops(jive::output * state_edge){
                 for (size_t j = 0; j < store_nodes.size(); ++j) {
                     assert(state_gate_addr_in->origin()->region() == store_addresses[j]->region());
                     assert(store_dequeues[j]->region() == store_addresses[j]->region());
-                    state_gate_addr_in->divert_to(jlm::hls::addr_queue_op::create(*state_gate_addr_in->origin(), *store_addresses[j], *store_dequeues[j], store_precedes[j]));
+                    state_gate_addr_in->divert_to(jlm::hls::addr_queue_op::create(*state_gate_addr_in->origin(), *store_addresses[j], *store_dequeues[j], store_precedes[j], config));
                 }
             }
         } else {
@@ -390,7 +390,7 @@ jive::output * process_loops(jive::output * state_edge){
     }
 }
 
-void jlm::hls::mem_queue(jive::region *region) {
+void jlm::hls::mem_queue(jive::region *region, const AddrQueueConfig &config) {
     auto lambda = dynamic_cast<const jlm::lambda::node *>(region->nodes.first());
     auto lambda_region = lambda->subregion();
     auto state_arg = GetMemoryStateArgument(*lambda);
@@ -418,7 +418,7 @@ void jlm::hls::mem_queue(jive::region *region) {
 
     for (size_t i = 0; i < entry_node->noutputs(); ++i) {
         jive::output * state_edge = entry_node->output(i);
-        process_loops(state_edge);
+        process_loops(state_edge, config);
     }
 }
 

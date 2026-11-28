@@ -1772,7 +1772,15 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueue(const jive::simple_node *node) {
 	auto body = module.getBody();
 
 	auto op = dynamic_cast<const hls::addr_queue_op *>(&(node->operation()));
-	auto capacity = op->capacity;
+	const auto &config = op->config;
+	size_t capacity = 0;
+	switch (config.kind) {
+		case hls::AddrQueueConfig::Kind::Exact:
+			capacity = config.params.at(0);
+			break;
+		default:
+			JLM_UNREACHABLE("Unsupported addr_queue_op configuration");
+	}
 
 	auto clock = GetClockSignal(module);
 	auto reset = GetResetSignal(module);

@@ -6,15 +6,16 @@
 #define JLM_BACKEND_HLS_RVSDG2RHLS_MEM_QUEUE_HPP
 
 #include <jlm/ir/RvsdgModule.hpp>
+#include <jlm/ir/hls/hls.hpp>
 
 namespace jlm{
 	namespace hls{
 
 		void
-		mem_queue(jive::region *region);
+		mem_queue(jive::region *region, const AddrQueueConfig &config = AddrQueueConfig());
 
 		void
-		mem_queue(jlm::RvsdgModule &rm);
+		mem_queue(jlm::RvsdgModule &rm, const AddrQueueConfig &config = AddrQueueConfig());
 	}
 }
 #endif //JLM_BACKEND_HLS_RVSDG2RHLS_MEM_QUEUE_HPP

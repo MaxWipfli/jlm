@@ -10,6 +10,7 @@
 #include <jive/types/bitstring/constant.hpp>
 #include <jlm/ir/operators/operators.hpp>
 #include <jlm/ir/RvsdgModule.hpp>
+#include <jlm/ir/hls/hls.hpp>
 
 namespace jlm{
 	namespace hls{
@@ -20,7 +21,7 @@ namespace jlm{
 		}
 
 		void
-		rvsdg2rhls(jlm::RvsdgModule &rm);
+		rvsdg2rhls(jlm::RvsdgModule &rm, const AddrQueueConfig &addrQueueConfig = AddrQueueConfig());
 
 		void
 		rvsdg2ref(jlm::RvsdgModule &rm, std::string path);

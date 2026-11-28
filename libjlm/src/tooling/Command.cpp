@@ -378,6 +378,7 @@ JlmHlsCommand::ToString() const
     "jlm-hls ",
     "-o ", OutputFolder_.to_str(), " ",
     UseCirct_ ? "--circt " : "",
+    !AddrQueue_.empty() ? strfmt("--addrq ", AddrQueue_, " ") : "",
     InputFile_.to_str());
 }
 

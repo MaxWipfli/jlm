@@ -740,6 +740,91 @@ namespace jlm {
             }
         };
 
+        struct AddrQueueConfig {
+            enum class Kind {
+                None,
+                Exact,
+            };
+
+            Kind kind = Kind::Exact;
+            std::vector<size_t> params = {4};
+
+            bool operator==(const AddrQueueConfig &other) const noexcept {
+                return kind == other.kind && params == other.params;
+            }
+
+            bool operator!=(const AddrQueueConfig &other) const noexcept {
+                return !(*this == other);
+            }
+
+            static AddrQueueConfig Parse(const std::string &spec) {
+                if (spec.empty())
+                    throw jlm::error("Empty --addrq specification.");
+
+                std::vector<std::string> tokens;
+                size_t start = 0;
+                while (true) {
+                    auto pos = spec.find(':', start);
+                    if (pos == std::string::npos) {
+                        tokens.push_back(spec.substr(start));
+                        break;
+                    }
+                    tokens.push_back(spec.substr(start, pos - start));
+                    start = pos + 1;
+                }
+
+                const auto &kindStr = tokens[0];
+                std::vector<size_t> parsedParams;
+                for (size_t i = 1; i < tokens.size(); ++i) {
+                    if (tokens[i].empty())
+                        throw jlm::error("Empty integer parameter in --addrq specification: " + spec);
+                    size_t idx = 0;
+                    unsigned long long val = 0;
+                    try {
+                        val = std::stoull(tokens[i], &idx, 10);
+                    } catch (const std::exception &) {
+                        throw jlm::error("Invalid integer parameter '" + tokens[i] + "' in --addrq: " + spec);
+                    }
+                    if (idx != tokens[i].size())
+                        throw jlm::error("Invalid integer parameter '" + tokens[i] + "' in --addrq: " + spec);
+                    parsedParams.push_back(static_cast<size_t>(val));
+                }
+
+                AddrQueueConfig cfg;
+                if (kindStr == "none") {
+                    if (!parsedParams.empty())
+                        throw jlm::error("--addrq 'none' takes no parameters: " + spec);
+                    cfg.kind = Kind::None;
+                    cfg.params.clear();
+                    return cfg;
+                }
+                if (kindStr == "exact") {
+                    if (parsedParams.size() != 1 || parsedParams[0] == 0)
+                        throw jlm::error("--addrq 'exact' requires one positive integer depth (e.g. exact:4): " + spec);
+                    cfg.kind = Kind::Exact;
+                    cfg.params = std::move(parsedParams);
+                    return cfg;
+                }
+
+                throw jlm::error("Unknown --addrq kind '" + kindStr + "' in specification: " + spec);
+            }
+
+            std::string ToString(char sep = ':') const {
+                std::string out;
+                switch (kind) {
+                    case Kind::None:
+                        return "none";
+                    case Kind::Exact:
+                        out = "exact";
+                        break;
+                }
+                for (auto p : params) {
+                    out += sep + std::to_string(p);
+                }
+                return out;
+            }
+        };
+
         class addr_queue_op final : public jive::simple_op {
         public:
             virtual
@@ -748,17 +833,22 @@ namespace jlm {
             addr_queue_op(
                     const PointerType & pointerType,
                     size_t capacity,
-                    bool combinatorial)
-                    : simple_op(CreateInPorts(pointerType), CreateOutPorts(pointerType)), capacity(capacity), combinatorial(combinatorial) {}
+                    bool combinatorial,
+                    AddrQueueConfig config = AddrQueueConfig())
+                    : simple_op(CreateInPorts(pointerType), CreateOutPorts(pointerType)),
+                      combinatorial(combinatorial),
+                      capacity(capacity),
+                      config(std::move(config)) {}
 
             bool
             operator==(const jive::operation &other) const noexcept override {
-                // TODO:
                 auto ot = dynamic_cast<const addr_queue_op *>(&other);
-                // check predicate and value
                 return ot
                        && ot->argument(1).type() == argument(1).type()
-                       && ot->narguments() == narguments();
+                       && ot->narguments() == narguments()
+                       && ot->combinatorial == combinatorial
+                       && ot->capacity == capacity
+                       && ot->config == config;
             }
 
             static std::vector<jive::port>
@@ -778,10 +868,8 @@ namespace jlm {
 
             std::string
             debug_string() const override {
-                if(combinatorial){
-                    return "HLS_ADDR_QUEUE_COMB_"+ argument(narguments()-1).type().debug_string();
-                }
-                return "HLS_ADDR_QUEUE_"+ argument(narguments()-1).type().debug_string();
+                std::string prefix = combinatorial ? "HLS_ADDR_QUEUE_COMB_" : "HLS_ADDR_QUEUE_";
+                return prefix + config.ToString('_') + "_" + argument(narguments()-1).type().debug_string();
             }
 
             std::unique_ptr<jive::operation>
@@ -795,17 +883,19 @@ namespace jlm {
                     jive::output &enq,
                     jive::output &deq,
                     bool combinatorial,
-                    size_t capacity = 4
+                    const AddrQueueConfig &config = AddrQueueConfig()
             ) {
                 auto region = check.region();
                 auto pointerType = dynamic_cast<const PointerType*>(&check.type());
-                addr_queue_op op(*pointerType, capacity, combinatorial);
+                size_t cap = config.params.empty() ? 0 : config.params[0];
+                addr_queue_op op(*pointerType, cap, combinatorial, config);
                 return jive::simple_node::create_normalized(region, op, {&check, &enq, &deq})[0];
             }
 
 
             bool combinatorial;
             size_t capacity;
+            AddrQueueConfig config;
         };
 
         class state_gate_op final : public jive::simple_op {

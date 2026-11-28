@@ -400,7 +400,7 @@ void replace_intrinsics(jlm::RvsdgModule &rhls){
 }
 
 void
-jlm::hls::rvsdg2rhls(jlm::RvsdgModule &rhls) {
+jlm::hls::rvsdg2rhls(jlm::RvsdgModule &rhls, const AddrQueueConfig &addrQueueConfig) {
     replace_intrinsics(rhls);
 	pre_opt(rhls);
     merge_gamma(rhls);
@@ -429,7 +429,9 @@ jlm::hls::rvsdg2rhls(jlm::RvsdgModule &rhls) {
 	// rhls optimization
 	jlm::hls::dne(rhls);
     jlm::hls::alloca_conv(rhls);
-    jlm::hls::mem_queue(rhls);
+    if (addrQueueConfig.kind != AddrQueueConfig::Kind::None) {
+        jlm::hls::mem_queue(rhls, addrQueueConfig);
+    }
     jlm::hls::mem_conv(rhls);
     jlm::hls::memstate_conv(rhls);
     jlm::hls::bram_pointers(rhls);

@@ -232,6 +232,7 @@ public:
     , OutputFormat_(OutputFormat::Firrtl)
     , ExtractHlsFunction_(false)
     , UseCirct_(false)
+    , AddrQueue_("exact:4")
   {}
 
   void
@@ -243,6 +244,7 @@ public:
   std::string HlsFunction_;
   bool ExtractHlsFunction_;
   bool UseCirct_;
+  std::string AddrQueue_;
 };
 
 /**
@@ -286,6 +288,7 @@ public:
     , OptimizationLevel_(OptimizationLevel::O0)
     , LanguageStandard_(LanguageStandard::None)
     , OutputFile_("a.out")
+    , AddrQueue_("exact:4")
   {}
 
   void
@@ -316,6 +319,7 @@ public:
 
   std::vector<Compilation> Compilations_;
   std::string HlsFunctionRegex_;
+  std::string AddrQueue_;
 };
 
 class JhlsCommandLineOptions::Compilation {
