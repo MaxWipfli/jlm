@@ -49,6 +49,7 @@
 #include "jlm/backend/hls/rvsdg2rhls/instrument-ref.hpp"
 #include "jlm/backend/hls/rvsdg2rhls/merge-gamma.hpp"
 #include "jlm/backend/hls/rvsdg2rhls/bram-pointers.hpp"
+#include "jlm/backend/hls/util/view.hpp"
 #include <jlm/opt/alias-analyses/Optimization.hpp>
 #include "jive/types/bitstring/comparison.hpp"
 
