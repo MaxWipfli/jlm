@@ -947,6 +947,9 @@ namespace jlm {
                     auto sz = JlmSize(tp);
                     max_width = sz>max_width?sz:max_width;
                 }
+                if (max_width == 0) {
+                    max_width = 32;
+                }
                 std::vector<jive::port> ports;
                 ports.emplace_back(get_mem_res_type(jive::bittype(max_width)));
                 ports.emplace_back(get_mem_res_type(jive::bittype(max_width)));
@@ -1033,12 +1036,15 @@ namespace jlm {
             {
                 int max_width = 0;
                 for (auto tp:load_types) {
-                    auto sz = JlmSize(tp);
+                    auto sz = JlmSize(&tp->GetElementType());
                     max_width = sz>max_width?sz:max_width;
                 }
                 for (auto tp:store_types) {
-                    auto sz = JlmSize(tp);
+                    auto sz = JlmSize(&tp->GetElementType());
                     max_width = sz>max_width?sz:max_width;
+                }
+                if (max_width == 0) {
+                    max_width = 32;
                 }
                 std::vector<jive::port> ports;
                 ports.emplace_back(get_mem_req_type(jlm::PointerType(jive::bittype(max_width)), !store_types.empty()));

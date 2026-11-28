@@ -487,6 +487,9 @@ void jlm::hls::generate_mem_port(const jlm::lambda::node * lambda,
         auto sz = JlmSize(tp);
         max_width = sz>max_width?sz:max_width;
     }
+    if (max_width == 0) {
+        max_width = 32;
+    }
     auto mem_resp_type = get_mem_res_type(jive::bittype(max_width));
     auto mem_resp_argument = jive::argument::create(lambda_region, nullptr, *mem_resp_type);
     auto mem_resp_argument2 = jive::argument::create(lambda_region, nullptr, *mem_resp_type);
