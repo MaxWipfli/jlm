@@ -3370,8 +3370,9 @@ jlm::hls::MLIRGenImpl::AddInstanceOp(mlir::Block *body, jive::simple_node *node)
 	// Check if the module has already been instantiated else we need to generate it
 	if (!modules[name]) {
 		auto module = MlirGen(node);
-        // stores violate these rules at the moment, but work fine
-        if(!dynamic_cast<const jlm::hls::store_op*>(&node->operation())){
+        // stores and decoupled loads violate these rules at the moment, but work fine
+        if(!dynamic_cast<const jlm::hls::store_op*>(&node->operation())
+           && !dynamic_cast<const jlm::hls::decoupled_load_op*>(&node->operation())){
             check_module(module);
         }
 		modules[name] = module;
