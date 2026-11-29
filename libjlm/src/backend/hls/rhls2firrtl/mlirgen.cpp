@@ -1781,61 +1781,12 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueue(const jive::simple_node *node) {
 		default:
 			JLM_UNREACHABLE("Unsupported addr_queue_op configuration");
 	}
+	JLM_ASSERT(capacity > 0);
 
 	auto clock = GetClockSignal(module);
 	auto reset = GetResetSignal(module);
 	auto zeroBitValue = GetConstant(body, 1, 0);
-	auto zeroValue = GetConstant(body, JlmSize(&node->input(0)->type()), 0);
 	auto oneBitValue = GetConstant(body, 1, 1);
-
-	// Registers
-	llvm::SmallVector<circt::firrtl::RegResetOp> validRegs;
-	llvm::SmallVector<circt::firrtl::RegResetOp> dataRegs;
-	for (size_t i=0; i<=capacity; i++) {
-		std::string validName("buf");
-		validName.append(std::to_string(i));
-		validName.append("_valid_reg");
-		auto validReg = builder.create<circt::firrtl::RegResetOp>(
-				location,
-				GetIntType(1),
-				clock,
-				reset,
-				zeroBitValue,
-				builder.getStringAttr(validName));
-		body->push_back(validReg);
-		validRegs.push_back(validReg);
-
-		std::string dataName("buf");
-		dataName.append(std::to_string(i));
-		dataName.append("_data_reg");
-		auto dataReg = builder.create<circt::firrtl::RegResetOp>(
-				location,
-				GetIntType(&node->input(0)->type()),
-				clock,
-				reset,
-				zeroValue,
-				builder.getStringAttr(dataName));
-		body->push_back(dataReg);
-		dataRegs.push_back(dataReg);
-	}
-	// FIXME
-	// Resource waste as the registers will constantly be set to zero
-	// This simplifies the code below but might waste resources unless
-	// the tools are clever anough to replace it with a constant
-	Connect(body, validRegs[capacity], zeroBitValue);
-	Connect(body, dataRegs[capacity], zeroValue);
-
-	// Add wires
-	llvm::SmallVector<circt::firrtl::WireOp> shiftWires;
-	llvm::SmallVector<circt::firrtl::WireOp> consumedWires;
-	for (size_t i=0; i<=capacity; i++) {
-		std::string shiftName("shift_out");
-		shiftName.append(std::to_string(i));
-		shiftWires.push_back(AddWireOp(body, shiftName, 1));
-		std::string consumedName("in_consumed");
-		consumedName.append(std::to_string(i));
-		consumedWires.push_back(AddWireOp(body, consumedName, 1));
-	}
 
 	auto checkBundle = GetInPort(module, 0);
 	auto checkReady = GetSubfield(body, checkBundle, "ready");
@@ -1856,75 +1807,134 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueue(const jive::simple_node *node) {
 	auto outValid = GetSubfield(body, outBundle, "valid");
 	auto outData = GetSubfield(body, outBundle, "data");
 
-	// Connect out to addr
-    auto addr_in_queue_wire = AddWireOp(body, "addr_in_queue", 1);
-    auto addr_out_valid = AddAndOp(body, checkValid, AddNotOp(body, addr_in_queue_wire));
+	// Slot storage: valid registers need reset, data registers do not
+	// (data is only ever read when the corresponding valid register is set).
+	llvm::SmallVector<circt::firrtl::RegResetOp> validRegs;
+	llvm::SmallVector<circt::firrtl::RegOp> dataRegs;
+	validRegs.reserve(capacity);
+	dataRegs.reserve(capacity);
+	for (size_t i = 0; i < capacity; i++) {
+		std::string validName = "buf" + std::to_string(i) + "_valid_reg";
+		auto validReg = builder.create<circt::firrtl::RegResetOp>(
+				location,
+				GetIntType(1),
+				clock,
+				reset,
+				zeroBitValue,
+				builder.getStringAttr(validName));
+		body->push_back(validReg);
+		validRegs.push_back(validReg);
+
+		std::string dataName = "buf" + std::to_string(i) + "_data_reg";
+		auto dataReg = builder.create<circt::firrtl::RegOp>(
+				location,
+				GetIntType(&node->input(0)->type()),
+				clock,
+				builder.getStringAttr(dataName));
+		body->push_back(dataReg);
+		dataRegs.push_back(dataReg);
+	}
+
+	// Ready / fire signals:
+	// Queue is full iff all valid bits are 1; non-empty iff any valid bit is 1.
+	mlir::Value allValid = validRegs[0];
+	mlir::Value anyValid = validRegs[0];
+	for (size_t i = 1; i < capacity; i++) {
+		allValid = AddAndOp(body, allValid, validRegs[i]);
+		anyValid = AddOrOp(body, anyValid, validRegs[i]);
+	}
+	auto enqReadyVal = AddNotOp(body, allValid);
+	auto deqReadyVal = anyValid;
+	Connect(body, enqReady, enqReadyVal);
+	Connect(body, deqReady, deqReadyVal);
+
+	auto enqFire = AddAndOp(body, enqReadyVal, enqValid);
+	auto deqFire = AddAndOp(body, deqReadyVal, deqValid);
+
+	if (capacity == 1) {
+		// Single-slot queue: no head/tail pointers needed.
+		// enqFire and deqFire are mutually exclusive since enqReady == !validRegs[0].
+		auto nextValid = AddOrOp(body, enqFire, AddAndOp(body, validRegs[0], AddNotOp(body, deqFire)));
+		Connect(body, validRegs[0], nextValid);
+		auto enqWhen = AddWhenOp(body, enqFire, false);
+		Connect(enqWhen.getThenBodyBuilder().getBlock(), dataRegs[0], enqData);
+	} else {
+		// Circular buffer with one-hot head/tail ring counters:
+		// eliminates data-shifting muxes (dataRegs only ever load enqData via CE).
+		llvm::SmallVector<circt::firrtl::RegResetOp> headOhRegs;
+		llvm::SmallVector<circt::firrtl::RegResetOp> tailOhRegs;
+		headOhRegs.reserve(capacity);
+		tailOhRegs.reserve(capacity);
+		for (size_t i = 0; i < capacity; i++) {
+			auto initVal = (i == 0) ? oneBitValue : zeroBitValue;
+			auto headReg = builder.create<circt::firrtl::RegResetOp>(
+					location,
+					GetIntType(1),
+					clock,
+					reset,
+					initVal,
+					builder.getStringAttr("head_oh_" + std::to_string(i)));
+			body->push_back(headReg);
+			headOhRegs.push_back(headReg);
+
+			auto tailReg = builder.create<circt::firrtl::RegResetOp>(
+					location,
+					GetIntType(1),
+					clock,
+					reset,
+					initVal,
+					builder.getStringAttr("tail_oh_" + std::to_string(i)));
+			body->push_back(tailReg);
+			tailOhRegs.push_back(tailReg);
+		}
+
+		// Rotate head_oh on deqFire, tail_oh on enqFire
+		auto deqRotWhen = AddWhenOp(body, deqFire, false);
+		auto deqRotBody = deqRotWhen.getThenBodyBuilder().getBlock();
+		for (size_t i = 0; i < capacity; i++) {
+			size_t prev = (i == 0) ? (capacity - 1) : (i - 1);
+			Connect(deqRotBody, headOhRegs[i], headOhRegs[prev]);
+		}
+
+		auto enqRotWhen = AddWhenOp(body, enqFire, false);
+		auto enqRotBody = enqRotWhen.getThenBodyBuilder().getBlock();
+		for (size_t i = 0; i < capacity; i++) {
+			size_t prev = (i == 0) ? (capacity - 1) : (i - 1);
+			Connect(enqRotBody, tailOhRegs[i], tailOhRegs[prev]);
+		}
+
+		// Per-slot valid and data updates:
+		// enqSlot[i] and deqSlot[i] are mutually exclusive because enqReady == !allValid
+		// and deqReady == anyValid (so when head == tail, either empty -> deqFire=0,
+		// or full -> enqFire=0).
+		for (size_t i = 0; i < capacity; i++) {
+			auto enqSlot = AddAndOp(body, enqFire, tailOhRegs[i]);
+			auto deqSlot = AddAndOp(body, deqFire, headOhRegs[i]);
+			auto nextValid = AddOrOp(body, enqSlot, AddAndOp(body, validRegs[i], AddNotOp(body, deqSlot)));
+			Connect(body, validRegs[i], nextValid);
+
+			auto enqWhen = AddWhenOp(body, enqSlot, false);
+			Connect(enqWhen.getThenBodyBuilder().getBlock(), dataRegs[i], enqData);
+		}
+	}
+
+	// Associative address lookup across all slots
+	mlir::Value addr_in_queue = AddAndOp(body, validRegs[0], AddEqOp(body, dataRegs[0], checkData));
+	for (size_t i = 1; i < capacity; ++i) {
+		auto slotMatch = AddAndOp(body, validRegs[i], AddEqOp(body, dataRegs[i], checkData));
+		addr_in_queue = AddOrOp(body, addr_in_queue, slotMatch);
+	}
+	if (op->combinatorial) {
+		// May not be the same as addr enqueued in same cycle
+		auto combMatch = AddAndOp(body, enqValid, AddEqOp(body, enqData, checkData));
+		addr_in_queue = AddOrOp(body, addr_in_queue, combMatch);
+	}
+
+	// Connect check -> out
+	auto addr_out_valid = AddAndOp(body, checkValid, AddNotOp(body, addr_in_queue));
 	Connect(body, outValid, addr_out_valid);
 	Connect(body, outData, checkData);
-    Connect(body, checkReady, AddAndOp(body, outReady, addr_out_valid));
-	auto andOp = AddAndOp(body, deqReady, deqValid);
-
-    Connect(body, deqReady, validRegs[0]);
-    // deq fire
-    Connect(body, shiftWires[0], andOp);
-//	if (op->pass_through) {
-//		auto notOp = AddNotOp(body, validRegs[0]);
-//		andOp = AddAndOp(body, notOp, outReady);
-//		Connect(body, consumedWires[0], andOp);
-//		auto whenOp = AddWhenOp(body, notOp, false);
-//		auto thenBody = whenOp.getThenBodyBuilder().getBlock();
-//		Connect(thenBody, outData, inData);
-//		Connect(thenBody, outValid, inValid);
-//	} else {
-		Connect(body, consumedWires[0], zeroBitValue);
-//	}
-
-	// The buffer is ready if the last one is empty
-	auto notOp = AddNotOp(body, validRegs[capacity-1]);
-	Connect(body, enqReady, notOp);
-
-	andOp = AddAndOp(body, enqReady, enqValid);
-    mlir::Value addr_in_queue = zeroBitValue;
-	for (size_t i = 0; i < capacity; ++i) {
-		Connect(body, consumedWires[i+1], consumedWires[i]);
-		Connect(body, shiftWires[i+1], zeroBitValue);
-
-		// When valid reg
-		auto whenOp = AddWhenOp(body, shiftWires[i], false);
-		auto thenBody = whenOp.getThenBodyBuilder().getBlock();
-		Connect(thenBody, validRegs[i], zeroBitValue);
-
-		// When will be empty
-		auto notOp = AddNotOp(body, validRegs[i]);
-		auto condition = AddOrOp(body, shiftWires[i], notOp);
-		whenOp = AddWhenOp(body, condition, false);
-		thenBody = whenOp.getThenBodyBuilder().getBlock();
-		// Create the condition needed in nested when
-		notOp = AddNotOp(thenBody, consumedWires[i]);
-		auto elseCondition = AddAndOp(thenBody, andOp, notOp);
-
-		// Nested when valid reg
-		whenOp = AddWhenOp(thenBody, validRegs[i+1], true);
-		thenBody = whenOp.getThenBodyBuilder().getBlock();
-		Connect(thenBody, validRegs[i], oneBitValue);
-		Connect(thenBody, dataRegs[i], dataRegs[i+1]);
-		Connect(thenBody, shiftWires[i+1], oneBitValue);
-
-		// Nested else in available
-		auto elseBody = whenOp.getElseBodyBuilder().getBlock();
-		auto nestedWhen = AddWhenOp(elseBody, elseCondition, false);
-		thenBody = nestedWhen.getThenBodyBuilder().getBlock();
-		Connect(thenBody, consumedWires[i+1], oneBitValue);
-		Connect(thenBody, validRegs[i], oneBitValue);
-		Connect(thenBody, dataRegs[i], enqData);
-
-        addr_in_queue = AddOrOp(body, addr_in_queue, AddAndOp(body, validRegs[i], AddEqOp(body, dataRegs[i], checkData)));
-	}
-    if(op->combinatorial){
-        // may not be the same as addr enqueued in same cycle
-        addr_in_queue = AddOrOp(body, addr_in_queue, AddAndOp(body, enqValid, AddEqOp(body, enqData, checkData)));
-    }
-    Connect(body, addr_in_queue_wire, addr_in_queue);
+	Connect(body, checkReady, AddAndOp(body, outReady, addr_out_valid));
 
 	return module;
 }
