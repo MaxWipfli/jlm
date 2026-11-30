@@ -7,6 +7,9 @@
 #include "jlm/backend/hls/rhls2firrtl/mlirgen.hpp"
 #include <jlm/opt/alias-analyses/Operators.hpp>
 
+#include <algorithm>
+#include <random>
+
 #ifdef CIRCT
 
 // Handles nodes with 2 inputs and 1 output
@@ -1945,6 +1948,117 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueueExact(const jive::simple_node *node) {
 	return module;
 }
 
+namespace {
+
+using H3Matrix = std::vector<std::vector<int>>;
+
+int
+GetGf2MatrixRank(H3Matrix mat) {
+	const int numRows = mat.size();
+	const int numCols = mat[0].size();
+	int rank = 0;
+
+	for (int col = 0; col < numCols && rank < numRows; ++col) {
+		int pivotRow = -1;
+		for (int row = rank; row < numRows; ++row) {
+			if (mat[row][col] == 1) {
+				pivotRow = row;
+				break;
+			}
+		}
+		if (pivotRow != -1) {
+			std::swap(mat[rank], mat[pivotRow]);
+			for (int row = rank + 1; row < numRows; ++row) {
+				if (mat[row][col] == 1) {
+					for (int c = col; c < numCols; ++c) {
+						mat[row][c] ^= mat[rank][c];
+					}
+				}
+			}
+			rank++;
+		}
+	}
+
+	return rank;
+}
+
+std::vector<H3Matrix>
+GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint64_t seed = 42) {
+	JLM_ASSERT(numHashFunctions > 0 && hashWidth > 0 && inputWidth > 0);
+
+	if (numHashFunctions == 1 && hashWidth == inputWidth) {
+		H3Matrix identity(hashWidth, std::vector<int>(inputWidth, 0));
+		for (int i = 0; i < hashWidth; ++i) {
+			identity[i][i] = 1;
+		}
+		return {identity};
+	}
+
+	std::mt19937_64 rng(seed);
+	const int fullRank = std::min(hashWidth, inputWidth);
+	const int stackedFullRank = std::min(numHashFunctions * hashWidth, inputWidth);
+
+	while (true) {
+		std::vector<H3Matrix> matrices;
+		matrices.reserve(numHashFunctions);
+
+		for (int i = 0; i < numHashFunctions; ) {
+			H3Matrix matrix(hashWidth, std::vector<int>(inputWidth, 0));
+			for (int r = 0; r < hashWidth; ++r) {
+				for (int c = 0; c < inputWidth; ++c) {
+					matrix[r][c] = rng() & 1;
+				}
+			}
+
+			// 1. Per-matrix full rank over GF(2)
+			if (GetGf2MatrixRank(matrix) < fullRank) {
+				continue;
+			}
+
+			// 2. No all-zero columns
+			bool zeroCol = false;
+			for (int c = 0; c < inputWidth; ++c) {
+				bool anyOne = false;
+				for (int r = 0; r < hashWidth; ++r) {
+					if (matrix[r][c] == 1) {
+						anyOne = true;
+						break;
+					}
+				}
+				if (!anyOne) {
+					zeroCol = true;
+					break;
+				}
+			}
+			if (zeroCol) {
+				continue;
+			}
+
+			// TODO: Check low-window rank (e.g. lowest hashWidth columns) so small arrays
+			// whose upper address bits are 0 do not suffer rank collapse on stride-1 accesses.
+			// TODO: Bound row/column Hamming weight (e.g. <= 6 ones per row) so each hash bit
+			// fits in a single Kintex-7 LUT6 for better area and timing.
+
+			matrices.push_back(std::move(matrix));
+			++i;
+		}
+
+		// 3. Stacked matrix full rank over GF(2)
+		H3Matrix stacked;
+		stacked.reserve(numHashFunctions * hashWidth);
+		for (const auto &mat : matrices) {
+			stacked.insert(stacked.end(), mat.begin(), mat.end());
+		}
+		if (GetGf2MatrixRank(std::move(stacked)) < stackedFullRank) {
+			continue;
+		}
+
+		return matrices;
+	}
+}
+
+} // namespace
+
 llvm::SmallVector<mlir::Value>
 jlm::hls::MLIRGenImpl::EmitCbfHashes(
 		mlir::Block *body,
@@ -1952,19 +2066,48 @@ jlm::hls::MLIRGenImpl::EmitCbfHashes(
 		int addrBits,
 		int hashBits,
 		int k) {
-	// Placeholder hash: simply takes the log2(m) LSBs of the address for all k functions.
-	// Will be replaced with proper mixing hashes (accounting for byte-alignment zeros) next.
-	mlir::Value lsbHash;
-	if (hashBits > addrBits) {
-		lsbHash = AddPadOp(body, addr, hashBits);
-	} else {
-		lsbHash = AddBitsOp(body, addr, hashBits - 1, 0);
+	// JLM's bram-pointers pass generates byte addresses, so for 32-bit arrays
+	// addr[1:0] are always 0. Drop the 2 LSBs so we don't hash constant-zero bits
+	// (still sound for 8/16-bit accesses, only causing extra false positives within
+	// the same 4-byte word).
+	const int dropLsbs = (addrBits > 2) ? 2 : 0;
+	const int effectiveAddrBits = addrBits - dropLsbs;
+
+	auto matrices = GenerateH3HashMatrices(k, hashBits, effectiveAddrBits);
+
+	llvm::SmallVector<mlir::Value> addrBitVals;
+	addrBitVals.reserve(effectiveAddrBits);
+	for (int c = 0; c < effectiveAddrBits; ++c) {
+		addrBitVals.push_back(AddBitsOp(body, addr, c + dropLsbs, c + dropLsbs));
 	}
+
+	auto zeroBit = GetConstant(body, 1, 0);
 	llvm::SmallVector<mlir::Value> hashes;
 	hashes.reserve(k);
+
 	for (int j = 0; j < k; ++j) {
-		hashes.push_back(lsbHash);
+		llvm::SmallVector<mlir::Value> hashBitVals;
+		hashBitVals.reserve(hashBits);
+		for (int r = 0; r < hashBits; ++r) {
+			mlir::Value bitVal;
+			for (int c = 0; c < effectiveAddrBits; ++c) {
+				if (matrices[j][r][c] == 1) {
+					bitVal = bitVal ? AddXorOp(body, bitVal, addrBitVals[c]) : addrBitVals[c];
+				}
+			}
+			hashBitVals.push_back(bitVal ? bitVal : zeroBit);
+		}
+
+		// Concatenate hash bits from MSB (hashBits - 1) down to LSB (0)
+		mlir::Value hashVal = hashBitVals[hashBits - 1];
+		for (int r = hashBits - 2; r >= 0; --r) {
+			auto catOp = builder.create<circt::firrtl::CatPrimOp>(location, hashVal, hashBitVals[r]);
+			body->push_back(catOp);
+			hashVal = catOp;
+		}
+		hashes.push_back(hashVal);
 	}
+
 	return hashes;
 }
 
