@@ -1767,20 +1767,26 @@ jlm::hls::MLIRGenImpl::MlirGenBuffer(const jive::simple_node *node) {
 
 circt::firrtl::FModuleOp
 jlm::hls::MLIRGenImpl::MlirGenAddrQueue(const jive::simple_node *node) {
+	auto op = dynamic_cast<const hls::addr_queue_op *>(&(node->operation()));
+	JLM_ASSERT(op);
+	switch (op->config.kind) {
+		case hls::AddrQueueConfig::Kind::Exact:
+			return MlirGenAddrQueueExact(node);
+		case hls::AddrQueueConfig::Kind::Cbf:
+			return MlirGenAddrQueueCbf(node);
+		default:
+			JLM_UNREACHABLE("Unsupported addr_queue_op configuration");
+	}
+}
+
+circt::firrtl::FModuleOp
+jlm::hls::MLIRGenImpl::MlirGenAddrQueueExact(const jive::simple_node *node) {
 	// Create the module and its input/output ports
 	auto module = nodeToModule(node);
 	auto body = module.getBody();
 
 	auto op = dynamic_cast<const hls::addr_queue_op *>(&(node->operation()));
-	const auto &config = op->config;
-	size_t capacity = 0;
-	switch (config.kind) {
-		case hls::AddrQueueConfig::Kind::Exact:
-			capacity = config.params.at(0);
-			break;
-		default:
-			JLM_UNREACHABLE("Unsupported addr_queue_op configuration");
-	}
+	const size_t capacity = op->config.params.at(0);
 	JLM_ASSERT(capacity > 0);
 
 	auto clock = GetClockSignal(module);
@@ -1927,6 +1933,297 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueue(const jive::simple_node *node) {
 	if (op->combinatorial) {
 		// May not be the same as addr enqueued in same cycle
 		auto combMatch = AddAndOp(body, enqValid, AddEqOp(body, enqData, checkData));
+		addr_in_queue = AddOrOp(body, addr_in_queue, combMatch);
+	}
+
+	// Connect check -> out
+	auto addr_out_valid = AddAndOp(body, checkValid, AddNotOp(body, addr_in_queue));
+	Connect(body, outValid, addr_out_valid);
+	Connect(body, outData, checkData);
+	Connect(body, checkReady, AddAndOp(body, outReady, addr_out_valid));
+
+	return module;
+}
+
+llvm::SmallVector<mlir::Value>
+jlm::hls::MLIRGenImpl::EmitCbfHashes(
+		mlir::Block *body,
+		mlir::Value addr,
+		int addrBits,
+		int hashBits,
+		int k) {
+	// Placeholder hash: simply takes the log2(m) LSBs of the address for all k functions.
+	// Will be replaced with proper mixing hashes (accounting for byte-alignment zeros) next.
+	mlir::Value lsbHash;
+	if (hashBits > addrBits) {
+		lsbHash = AddPadOp(body, addr, hashBits);
+	} else {
+		lsbHash = AddBitsOp(body, addr, hashBits - 1, 0);
+	}
+	llvm::SmallVector<mlir::Value> hashes;
+	hashes.reserve(k);
+	for (int j = 0; j < k; ++j) {
+		hashes.push_back(lsbHash);
+	}
+	return hashes;
+}
+
+mlir::Value
+jlm::hls::MLIRGenImpl::EmitCbfOneHotMask(
+		mlir::Block *body,
+		const llvm::SmallVector<mlir::Value> &hashes) {
+	// dshl(UInt<1>(1), UInt<log2(m)>(h)) produces an exact UInt<m> one-hot bitvector.
+	auto one = GetConstant(body, 1, 1);
+	mlir::Value mask = AddDShlOp(body, one, hashes[0]);
+	for (size_t j = 1; j < hashes.size(); ++j) {
+		mask = AddOrOp(body, mask, AddDShlOp(body, one, hashes[j]));
+	}
+	return mask;
+}
+
+mlir::Value
+jlm::hls::MLIRGenImpl::EmitMuxTree(
+		mlir::Block *body,
+		const llvm::SmallVector<mlir::Value> &items,
+		mlir::Value sel,
+		int selBits) {
+	JLM_ASSERT(!items.empty());
+	const int numItems = items.size();
+	if (numItems == 1) {
+		return items[0];
+	}
+	const int paddedSize = 1 << selBits;
+	JLM_ASSERT(paddedSize >= numItems);
+	llvm::SmallVector<mlir::Value> level;
+	level.reserve(paddedSize);
+	for (int i = 0; i < paddedSize; ++i) {
+		level.push_back(i < numItems ? items[i] : items.back());
+	}
+	for (int b = 0; b < selBits; ++b) {
+		auto selBit = AddBitsOp(body, sel, b, b);
+		llvm::SmallVector<mlir::Value> nextLevel;
+		nextLevel.reserve(level.size() / 2);
+		for (size_t i = 0; i < level.size(); i += 2) {
+			nextLevel.push_back(AddMuxOp(body, selBit, level[i + 1], level[i]));
+		}
+		level = std::move(nextLevel);
+	}
+	JLM_ASSERT(level.size() == 1);
+	return level[0];
+}
+
+jlm::hls::MLIRGenImpl::SrlFifo
+jlm::hls::MLIRGenImpl::EmitSrlFifo(
+		mlir::Block *body,
+		mlir::Value clock,
+		mlir::Value reset,
+		int depth,
+		int width,
+		mlir::Value dataIn) {
+	JLM_ASSERT(depth > 0);
+	JLM_ASSERT(width > 0);
+
+	int cntBits = 1;
+	while ((1 << cntBits) <= depth) {
+		cntBits++;
+	}
+	int idxBits = 0;
+	while ((1 << idxBits) < depth) {
+		idxBits++;
+	}
+
+	auto cntZero = GetConstant(body, cntBits, 0);
+	auto cntOne = GetConstant(body, cntBits, 1);
+	auto cntFull = GetConstant(body, cntBits, depth);
+
+	auto pushWire = AddWireOp(body, "fifo_push", 1);
+	auto popWire = AddWireOp(body, "fifo_pop", 1);
+
+	// Occupancy counter (0..depth)
+	auto countReg = builder.create<circt::firrtl::RegResetOp>(
+			location,
+			GetIntType(cntBits),
+			clock,
+			reset,
+			cntZero,
+			builder.getStringAttr("fifo_count_reg"));
+	body->push_back(countReg);
+
+	auto full = AddEqOp(body, countReg, cntFull);
+	auto empty = AddEqOp(body, countReg, cntZero);
+
+	// Update occupancy counter: +1 on push only, -1 on pop only, hold otherwise
+	auto incOnly = AddAndOp(body, pushWire, AddNotOp(body, popWire));
+	auto decOnly = AddAndOp(body, AddNotOp(body, pushWire), popWire);
+	auto countPlus = AddBitsOp(body, AddAddOp(body, countReg, cntOne), cntBits - 1, 0);
+	auto countMinus = AddBitsOp(body, AddSubOp(body, countReg, cntOne), cntBits - 1, 0);
+	auto nextCount = AddMuxOp(body, incOnly, countPlus, AddMuxOp(body, decOnly, countMinus, countReg));
+	Connect(body, countReg, nextCount);
+
+	// Variable-tap SRL-friendly shift register (no reset so Vivado can infer SRL16E/SRL32E)
+	llvm::SmallVector<mlir::Value> srlRegs;
+	srlRegs.reserve(depth);
+	for (int i = 0; i < depth; ++i) {
+		auto reg = builder.create<circt::firrtl::RegOp>(
+				location,
+				GetIntType(width),
+				clock,
+				builder.getStringAttr("srl_data_" + std::to_string(i)));
+		body->push_back(reg);
+		srlRegs.push_back(reg);
+	}
+	{
+		auto shiftWhen = AddWhenOp(body, pushWire, false);
+		auto shiftBody = shiftWhen.getThenBodyBuilder().getBlock();
+		Connect(shiftBody, srlRegs[0], dataIn);
+		for (int i = 1; i < depth; ++i) {
+			Connect(shiftBody, srlRegs[i], srlRegs[i - 1]);
+		}
+	}
+
+	// Head element at dynamic tap srl[count - 1]
+	mlir::Value dataOut;
+	if (depth == 1) {
+		dataOut = srlRegs[0];
+	} else {
+		auto readIdx = AddBitsOp(body, AddSubOp(body, countReg, cntOne), idxBits - 1, 0);
+		dataOut = EmitMuxTree(body, srlRegs, readIdx, idxBits);
+	}
+
+	return SrlFifo{full, empty, pushWire, popWire, dataOut};
+}
+
+circt::firrtl::FModuleOp
+jlm::hls::MLIRGenImpl::MlirGenAddrQueueCbf(const jive::simple_node *node) {
+	// Counting Bloom Filter (CBF) address queue for cbf:<depth>:<m>:<k>.
+	//
+	// This uniform microarchitecture is optimized for the D=4, m=16, k=2 (16-bit
+	// BRAM pointer) operating point:
+	//   - Enqueue computes k log2(m)-bit hashes, one-hot decodes and OR-reduces
+	//     them into an m-bit mask, and pushes that m-bit mask into a reset-less
+	//     variable-tap shift register (Vivado SRL16E/SRL32E friendly). Storing the
+	//     m-bit mask eliminates both the dequeue hash unit and dequeue one-hot
+	//     decoder. (For very large m or non-SRL targets, storing the k*log2(m)-bit
+	//     hash indices or raw W-bit addresses in the FIFO could save FFs.)
+	//   - OR-deduplicating the k hashes per enqueue guarantees each store adds at
+	//     most +1 to any bucket, bounding counter width to ceil(log2(D + 1)) with
+	//     zero overflow/underflow risk.
+	//   - Lookup feeds the k check hash indices into k m:1 muxes over the m
+	//     non-zero flags rather than decoding check into an m-bit mask and testing
+	//     (chk_mask & ~non_zero) == 0, which uses more LUTs.
+	//   - Combinatorial bypass (op->combinatorial) compares the k enq/check hash
+	//     indices (k*log2(m) bits). If k*log2(m) > W, comparing raw enqData ==
+	//     checkData directly would use fewer LUTs and avoid same-cycle false
+	//     positives.
+	auto module = nodeToModule(node);
+	auto body = module.getBody();
+
+	auto op = dynamic_cast<const hls::addr_queue_op *>(&(node->operation()));
+	const int depth = op->config.params.at(0);
+	const int m = op->config.params.at(1);
+	const int k = op->config.params.at(2);
+	JLM_ASSERT(depth > 0);
+	JLM_ASSERT(m >= 2 && (m & (m - 1)) == 0);
+	JLM_ASSERT(k > 0);
+
+	int hashBits = 0;
+	while ((1 << hashBits) < m) {
+		hashBits++;
+	}
+	int cntBits = 1;
+	while ((1 << cntBits) <= depth) {
+		cntBits++;
+	}
+	const int addrBits = JlmSize(&node->input(0)->type());
+
+	auto clock = GetClockSignal(module);
+	auto reset = GetResetSignal(module);
+
+	auto cntZero = GetConstant(body, cntBits, 0);
+	auto cntOne = GetConstant(body, cntBits, 1);
+
+	auto checkBundle = GetInPort(module, 0);
+	auto checkReady = GetSubfield(body, checkBundle, "ready");
+	auto checkValid = GetSubfield(body, checkBundle, "valid");
+	auto checkData = GetSubfield(body, checkBundle, "data");
+
+	auto enqBundle = GetInPort(module, 1);
+	auto enqReady = GetSubfield(body, enqBundle, "ready");
+	auto enqValid = GetSubfield(body, enqBundle, "valid");
+	auto enqData = GetSubfield(body, enqBundle, "data");
+
+	auto deqBundle = GetInPort(module, 2);
+	auto deqReady = GetSubfield(body, deqBundle, "ready");
+	auto deqValid = GetSubfield(body, deqBundle, "valid");
+
+	auto outBundle = GetOutPort(module, 0);
+	auto outReady = GetSubfield(body, outBundle, "ready");
+	auto outValid = GetSubfield(body, outBundle, "valid");
+	auto outData = GetSubfield(body, outBundle, "data");
+
+	// Enqueue hash + OR-reduced m-bit mask
+	auto enqHashes = EmitCbfHashes(body, enqData, addrBits, hashBits, k);
+	auto enqMask = EmitCbfOneHotMask(body, enqHashes);
+
+	// SRL FIFO storing the m-bit enqueue masks
+	auto fifo = EmitSrlFifo(body, clock, reset, depth, m, enqMask);
+	auto enqReadyVal = AddNotOp(body, fifo.full);
+	auto deqReadyVal = AddNotOp(body, fifo.empty);
+	Connect(body, enqReady, enqReadyVal);
+	Connect(body, deqReady, deqReadyVal);
+
+	auto enqFire = AddAndOp(body, enqReadyVal, enqValid);
+	auto deqFire = AddAndOp(body, deqReadyVal, deqValid);
+	Connect(body, fifo.push, enqFire);
+	Connect(body, fifo.pop, deqFire);
+
+	auto deqMask = fifo.dataOut;
+
+	// CBF counter array: m counters of width ceil(log2(depth + 1))
+	auto zeroMask = GetConstant(body, m, 0);
+	auto incMask = AddMuxOp(body, enqFire, enqMask, zeroMask);
+	auto decMask = AddMuxOp(body, deqFire, deqMask, zeroMask);
+	auto incOnlyMask = AddAndOp(body, incMask, AddNotOp(body, decMask));
+	auto decOnlyMask = AddAndOp(body, AddNotOp(body, incMask), decMask);
+
+	llvm::SmallVector<mlir::Value> nonZeroBits;
+	nonZeroBits.reserve(m);
+	for (int i = 0; i < m; ++i) {
+		auto ctrReg = builder.create<circt::firrtl::RegResetOp>(
+				location,
+				GetIntType(cntBits),
+				clock,
+				reset,
+				cntZero,
+				builder.getStringAttr("cbf_cnt_" + std::to_string(i)));
+		body->push_back(ctrReg);
+
+		auto incOnly = AddBitsOp(body, incOnlyMask, i, i);
+		auto decOnly = AddBitsOp(body, decOnlyMask, i, i);
+		auto ctrPlus = AddBitsOp(body, AddAddOp(body, ctrReg, cntOne), cntBits - 1, 0);
+		auto ctrMinus = AddBitsOp(body, AddSubOp(body, ctrReg, cntOne), cntBits - 1, 0);
+		auto nextCtr = AddMuxOp(body, incOnly, ctrPlus, AddMuxOp(body, decOnly, ctrMinus, ctrReg));
+		Connect(body, ctrReg, nextCtr);
+
+		nonZeroBits.push_back(AddNeqOp(body, ctrReg, cntZero));
+	}
+
+	// Check path: k hashes -> k m:1 muxes into nonZeroBits -> k-input AND
+	auto checkHashes = EmitCbfHashes(body, checkData, addrBits, hashBits, k);
+	mlir::Value cbfHit = EmitMuxTree(body, nonZeroBits, checkHashes[0], hashBits);
+	for (int j = 1; j < k; ++j) {
+		auto hitJ = EmitMuxTree(body, nonZeroBits, checkHashes[j], hashBits);
+		cbfHit = AddAndOp(body, cbfHit, hitJ);
+	}
+
+	mlir::Value addr_in_queue = cbfHit;
+	if (op->combinatorial) {
+		// Same-cycle bypass: sound since equal addresses produce identical hashes.
+		mlir::Value hashMatch = AddEqOp(body, enqHashes[0], checkHashes[0]);
+		for (int j = 1; j < k; ++j) {
+			hashMatch = AddAndOp(body, hashMatch, AddEqOp(body, enqHashes[j], checkHashes[j]));
+		}
+		auto combMatch = AddAndOp(body, enqValid, hashMatch);
 		addr_in_queue = AddOrOp(body, addr_in_queue, combMatch);
 	}
 

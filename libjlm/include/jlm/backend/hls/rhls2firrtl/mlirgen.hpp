@@ -74,6 +74,36 @@ namespace jlm {
 			circt::firrtl::FModuleOp MlirGenTrigger(const jive::simple_node *node);
 			circt::firrtl::FModuleOp MlirGenPrint(const jive::simple_node *node);
 			circt::firrtl::FModuleOp MlirGenAddrQueue(const jive::simple_node *node);
+			circt::firrtl::FModuleOp MlirGenAddrQueueExact(const jive::simple_node *node);
+			circt::firrtl::FModuleOp MlirGenAddrQueueCbf(const jive::simple_node *node);
+			llvm::SmallVector<mlir::Value> EmitCbfHashes(
+					mlir::Block *body,
+					mlir::Value addr,
+					int addrBits,
+					int hashBits,
+					int k);
+			mlir::Value EmitCbfOneHotMask(
+					mlir::Block *body,
+					const llvm::SmallVector<mlir::Value> &hashes);
+			struct SrlFifo {
+				mlir::Value full;
+				mlir::Value empty;
+				mlir::Value push;
+				mlir::Value pop;
+				mlir::Value dataOut;
+			};
+			SrlFifo EmitSrlFifo(
+					mlir::Block *body,
+					mlir::Value clock,
+					mlir::Value reset,
+					int depth,
+					int width,
+					mlir::Value dataIn);
+			mlir::Value EmitMuxTree(
+					mlir::Block *body,
+					const llvm::SmallVector<mlir::Value> &items,
+					mlir::Value sel,
+					int selBits);
 			circt::firrtl::FModuleOp MlirGenPredicationBuffer(const jive::simple_node *node);
 			circt::firrtl::FModuleOp MlirGenBuffer(const jive::simple_node *node);
 			circt::firrtl::FModuleOp MlirGenDMux(const jive::simple_node *node);

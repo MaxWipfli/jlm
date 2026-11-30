@@ -744,6 +744,7 @@ namespace jlm {
             enum class Kind {
                 None,
                 Exact,
+                Cbf,
             };
 
             Kind kind = Kind::Exact;
@@ -805,6 +806,17 @@ namespace jlm {
                     cfg.params = std::move(parsedParams);
                     return cfg;
                 }
+                if (kindStr == "cbf") {
+                    if (parsedParams.size() != 3 ||
+                        parsedParams[0] == 0 ||
+                        parsedParams[1] < 2 ||
+                        (parsedParams[1] & (parsedParams[1] - 1)) != 0 ||
+                        parsedParams[2] == 0)
+                        throw jlm::error("--addrq 'cbf' requires <depth>:<m>:<k> with depth>=1, m>=2 power of two, k>=1 (e.g. cbf:4:16:2): " + spec);
+                    cfg.kind = Kind::Cbf;
+                    cfg.params = std::move(parsedParams);
+                    return cfg;
+                }
 
                 throw jlm::error("Unknown --addrq kind '" + kindStr + "' in specification: " + spec);
             }
@@ -816,6 +828,9 @@ namespace jlm {
                         return "none";
                     case Kind::Exact:
                         out = "exact";
+                        break;
+                    case Kind::Cbf:
+                        out = "cbf";
                         break;
                 }
                 for (auto p : params) {
