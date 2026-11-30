@@ -2089,13 +2089,13 @@ jlm::hls::MLIRGenImpl::EmitCbfHashes(
 		llvm::SmallVector<mlir::Value> hashBitVals;
 		hashBitVals.reserve(hashBits);
 		for (int r = 0; r < hashBits; ++r) {
-			mlir::Value bitVal;
+			mlir::Value bitVal = zeroBit;
 			for (int c = 0; c < effectiveAddrBits; ++c) {
 				if (matrices[j][r][c] == 1) {
-					bitVal = bitVal ? AddXorOp(body, bitVal, addrBitVals[c]) : addrBitVals[c];
+					bitVal = AddXorOp(body, bitVal, addrBitVals[c]);
 				}
 			}
-			hashBitVals.push_back(bitVal ? bitVal : zeroBit);
+			hashBitVals.push_back(bitVal);
 		}
 
 		// Concatenate hash bits from MSB (hashBits - 1) down to LSB (0)
@@ -2117,9 +2117,9 @@ jlm::hls::MLIRGenImpl::EmitCbfOneHotMask(
 		const llvm::SmallVector<mlir::Value> &hashes) {
 	// dshl(UInt<1>(1), UInt<log2(m)>(h)) produces an exact UInt<m> one-hot bitvector.
 	auto one = GetConstant(body, 1, 1);
-	mlir::Value mask = AddDShlOp(body, one, hashes[0]);
-	for (size_t j = 1; j < hashes.size(); ++j) {
-		mask = AddOrOp(body, mask, AddDShlOp(body, one, hashes[j]));
+	mlir::Value mask = GetConstant(body, 1, 0);
+	for (auto hash : hashes) {
+		mask = AddOrOp(body, mask, AddDShlOp(body, one, hash));
 	}
 	return mask;
 }
@@ -2353,28 +2353,27 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueueCbf(const jive::simple_node *node) {
 
 	// Check path: k hashes -> k m:1 muxes into nonZeroBits -> k-input AND
 	auto checkHashes = EmitCbfHashes(body, checkData, addrBits, hashBits, k);
-	mlir::Value cbfHit = EmitMuxTree(body, nonZeroBits, checkHashes[0], hashBits);
-	for (int j = 1; j < k; ++j) {
+	mlir::Value cbfHit = GetConstant(body, 1, 1);
+	for (int j = 0; j < k; ++j) {
 		auto hitJ = EmitMuxTree(body, nonZeroBits, checkHashes[j], hashBits);
 		cbfHit = AddAndOp(body, cbfHit, hitJ);
 	}
 
-	mlir::Value addr_in_queue = cbfHit;
+	mlir::Value addrInQueue = cbfHit;
 	if (op->combinatorial) {
 		// Same-cycle bypass: sound since equal addresses produce identical hashes.
-		mlir::Value hashMatch = AddEqOp(body, enqHashes[0], checkHashes[0]);
-		for (int j = 1; j < k; ++j) {
-			hashMatch = AddAndOp(body, hashMatch, AddEqOp(body, enqHashes[j], checkHashes[j]));
+		mlir::Value combMatch = enqValid;
+		for (int j = 0; j < k; ++j) {
+			combMatch = AddAndOp(body, combMatch, AddEqOp(body, enqHashes[j], checkHashes[j]));
 		}
-		auto combMatch = AddAndOp(body, enqValid, hashMatch);
-		addr_in_queue = AddOrOp(body, addr_in_queue, combMatch);
+		addrInQueue = AddOrOp(body, addrInQueue, combMatch);
 	}
 
 	// Connect check -> out
-	auto addr_out_valid = AddAndOp(body, checkValid, AddNotOp(body, addr_in_queue));
-	Connect(body, outValid, addr_out_valid);
+	auto addrOutValid = AddAndOp(body, checkValid, AddNotOp(body, addrInQueue));
+	Connect(body, outValid, addrOutValid);
 	Connect(body, outData, checkData);
-	Connect(body, checkReady, AddAndOp(body, outReady, addr_out_valid));
+	Connect(body, checkReady, AddAndOp(body, outReady, addrOutValid));
 
 	return module;
 }
