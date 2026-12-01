@@ -1997,6 +1997,11 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 	std::mt19937_64 rng(seed);
 	const int fullRank = std::min(hashWidth, inputWidth);
 	const int stackedFullRank = std::min(numHashFunctions * hashWidth, inputWidth);
+	// Bound per-row Hamming weight to <= 6 so each hash bit fits in a single
+	// Kintex-7 LUT6, while remaining feasible to cover all columns when
+	// inputWidth > 6 * hashWidth.
+	constexpr int kMaxLut6Inputs = 6;
+	const int maxRowWeight = std::max(kMaxLut6Inputs, (inputWidth + hashWidth - 1) / hashWidth);
 
 	while (true) {
 		std::vector<H3Matrix> matrices;
@@ -2004,18 +2009,30 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 
 		for (int i = 0; i < numHashFunctions; ) {
 			H3Matrix matrix(hashWidth, std::vector<int>(inputWidth, 0));
+			bool rowTooHeavy = false;
 			for (int r = 0; r < hashWidth; ++r) {
+				int rowWeight = 0;
 				for (int c = 0; c < inputWidth; ++c) {
 					matrix[r][c] = rng() & 1;
+					rowWeight += matrix[r][c];
+				}
+				if (rowWeight > maxRowWeight) {
+					rowTooHeavy = true;
+					break;
 				}
 			}
 
-			// 1. Per-matrix full rank over GF(2)
+			// 1. Bounded row Hamming weight
+			if (rowTooHeavy) {
+				continue;
+			}
+
+			// 2. Per-matrix full rank over GF(2)
 			if (GetGf2MatrixRank(matrix) < fullRank) {
 				continue;
 			}
 
-			// 2. No all-zero columns
+			// 3. No all-zero columns
 			bool zeroCol = false;
 			for (int c = 0; c < inputWidth; ++c) {
 				bool anyOne = false;
@@ -2036,8 +2053,6 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 
 			// TODO: Check low-window rank (e.g. lowest hashWidth columns) so small arrays
 			// whose upper address bits are 0 do not suffer rank collapse on stride-1 accesses.
-			// TODO: Bound row/column Hamming weight (e.g. <= 6 ones per row) so each hash bit
-			// fits in a single Kintex-7 LUT6 for better area and timing.
 
 			matrices.push_back(std::move(matrix));
 			++i;
