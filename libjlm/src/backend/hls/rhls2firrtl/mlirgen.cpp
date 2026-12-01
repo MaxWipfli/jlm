@@ -2203,34 +2203,41 @@ jlm::hls::MLIRGenImpl::EmitSrlFifo(
 	auto nextCount = AddMuxOp(body, incOnly, countPlus, AddMuxOp(body, decOnly, countMinus, countReg));
 	Connect(body, countReg, nextCount);
 
-	// Variable-tap SRL-friendly shift register (no reset so Vivado can infer SRL16E/SRL32E)
-	llvm::SmallVector<mlir::Value> srlRegs;
-	srlRegs.reserve(depth);
-	for (int i = 0; i < depth; ++i) {
-		auto reg = builder.create<circt::firrtl::RegOp>(
-				location,
-				GetIntType(width),
-				clock,
-				builder.getStringAttr("srl_data_" + std::to_string(i)));
-		body->push_back(reg);
-		srlRegs.push_back(reg);
-	}
+	// Variable-tap SRL-friendly shift register (no reset, FIRRTL vector + subaccess
+	// so firtool emits an indexed array read and Vivado infers SRL16E/SRL32E).
+	auto srlType = circt::firrtl::FVectorType::get(GetIntType(width), depth);
+	auto srlReg = builder.create<circt::firrtl::RegOp>(
+			location,
+			srlType,
+			clock,
+			builder.getStringAttr("srl_data"));
+	body->push_back(srlReg);
 	{
 		auto shiftWhen = AddWhenOp(body, pushWire, false);
 		auto shiftBody = shiftWhen.getThenBodyBuilder().getBlock();
-		Connect(shiftBody, srlRegs[0], dataIn);
+		auto elem0 = builder.create<circt::firrtl::SubindexOp>(location, srlReg, 0);
+		shiftBody->push_back(elem0);
+		Connect(shiftBody, elem0, dataIn);
+		mlir::Value prev = elem0;
 		for (int i = 1; i < depth; ++i) {
-			Connect(shiftBody, srlRegs[i], srlRegs[i - 1]);
+			auto elemI = builder.create<circt::firrtl::SubindexOp>(location, srlReg, i);
+			shiftBody->push_back(elemI);
+			Connect(shiftBody, elemI, prev);
+			prev = elemI;
 		}
 	}
 
-	// Head element at dynamic tap srl[count - 1]
+	// Head element at dynamic tap srl_data[count - 1]
 	mlir::Value dataOut;
 	if (depth == 1) {
-		dataOut = srlRegs[0];
+		auto elem0 = builder.create<circt::firrtl::SubindexOp>(location, srlReg, 0);
+		body->push_back(elem0);
+		dataOut = elem0;
 	} else {
 		auto readIdx = AddBitsOp(body, AddSubOp(body, countReg, cntOne), idxBits - 1, 0);
-		dataOut = EmitMuxTree(body, srlRegs, readIdx, idxBits);
+		auto access = builder.create<circt::firrtl::SubaccessOp>(location, srlReg, readIdx);
+		body->push_back(access);
+		dataOut = access;
 	}
 
 	return SrlFifo{full, empty, pushWire, popWire, dataOut};
