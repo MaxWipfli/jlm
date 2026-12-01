@@ -81,7 +81,8 @@ namespace jlm {
 					mlir::Value addr,
 					int addrBits,
 					int hashBits,
-					int k);
+					int k,
+					uint64_t seed);
 			mlir::Value EmitCbfOneHotMask(
 					mlir::Block *body,
 					const llvm::SmallVector<mlir::Value> &hashes);

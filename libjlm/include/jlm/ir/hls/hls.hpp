@@ -807,12 +807,15 @@ namespace jlm {
                     return cfg;
                 }
                 if (kindStr == "cbf") {
-                    if (parsedParams.size() != 3 ||
+                    if ((parsedParams.size() != 3 && parsedParams.size() != 4) ||
                         parsedParams[0] == 0 ||
                         parsedParams[1] < 2 ||
                         (parsedParams[1] & (parsedParams[1] - 1)) != 0 ||
                         parsedParams[2] == 0)
-                        throw jlm::error("--addrq 'cbf' requires <depth>:<m>:<k> with depth>=1, m>=2 power of two, k>=1 (e.g. cbf:4:16:2): " + spec);
+                        throw jlm::error("--addrq 'cbf' requires <depth>:<m>:<k>[:<seed>] with depth>=1, m>=2 power of two, k>=1, seed>=0 (e.g. cbf:4:16:2 or cbf:4:16:2:0): " + spec);
+                    if (parsedParams.size() == 3) {
+                        parsedParams.push_back(0);
+                    }
                     cfg.kind = Kind::Cbf;
                     cfg.params = std::move(parsedParams);
                     return cfg;

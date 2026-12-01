@@ -1983,7 +1983,7 @@ GetGf2MatrixRank(H3Matrix mat) {
 }
 
 std::vector<H3Matrix>
-GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint64_t seed = 42) {
+GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint64_t seed = 0) {
 	JLM_ASSERT(numHashFunctions > 0 && hashWidth > 0 && inputWidth > 0);
 
 	if (numHashFunctions == 1 && hashWidth == inputWidth) {
@@ -2080,7 +2080,8 @@ jlm::hls::MLIRGenImpl::EmitCbfHashes(
 		mlir::Value addr,
 		int addrBits,
 		int hashBits,
-		int k) {
+		int k,
+		uint64_t seed) {
 	// JLM's bram-pointers pass generates byte addresses, so for 32-bit arrays
 	// addr[1:0] are always 0. Drop the 2 LSBs so we don't hash constant-zero bits
 	// (still sound for 8/16-bit accesses, only causing extra false positives within
@@ -2088,7 +2089,7 @@ jlm::hls::MLIRGenImpl::EmitCbfHashes(
 	const int dropLsbs = (addrBits > 2) ? 2 : 0;
 	const int effectiveAddrBits = addrBits - dropLsbs;
 
-	auto matrices = GenerateH3HashMatrices(k, hashBits, effectiveAddrBits);
+	auto matrices = GenerateH3HashMatrices(k, hashBits, effectiveAddrBits, seed);
 
 	llvm::SmallVector<mlir::Value> addrBitVals;
 	addrBitVals.reserve(effectiveAddrBits);
@@ -2287,6 +2288,7 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueueCbf(const jive::simple_node *node) {
 	const int depth = op->config.params.at(0);
 	const int m = op->config.params.at(1);
 	const int k = op->config.params.at(2);
+	const uint64_t seed = op->config.params.at(3);
 	JLM_ASSERT(depth > 0);
 	JLM_ASSERT(m >= 2 && (m & (m - 1)) == 0);
 	JLM_ASSERT(k > 0);
@@ -2327,7 +2329,7 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueueCbf(const jive::simple_node *node) {
 	auto outData = GetSubfield(body, outBundle, "data");
 
 	// Enqueue hash + OR-reduced m-bit mask
-	auto enqHashes = EmitCbfHashes(body, enqData, addrBits, hashBits, k);
+	auto enqHashes = EmitCbfHashes(body, enqData, addrBits, hashBits, k, seed);
 	auto enqMask = EmitCbfOneHotMask(body, enqHashes);
 
 	// SRL FIFO storing the m-bit enqueue masks
@@ -2374,7 +2376,7 @@ jlm::hls::MLIRGenImpl::MlirGenAddrQueueCbf(const jive::simple_node *node) {
 	}
 
 	// Check path: k hashes -> k m:1 muxes into nonZeroBits -> k-input AND
-	auto checkHashes = EmitCbfHashes(body, checkData, addrBits, hashBits, k);
+	auto checkHashes = EmitCbfHashes(body, checkData, addrBits, hashBits, k, seed);
 	mlir::Value cbfHit = GetConstant(body, 1, 1);
 	for (int j = 0; j < k; ++j) {
 		auto hitJ = EmitMuxTree(body, nonZeroBits, checkHashes[j], hashBits);
