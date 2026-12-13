@@ -1953,12 +1953,13 @@ namespace {
 using H3Matrix = std::vector<std::vector<int>>;
 
 int
-GetGf2MatrixRank(H3Matrix mat) {
+GetGf2MatrixRank(H3Matrix mat, int numCols = -1) {
 	const int numRows = mat.size();
-	const int numCols = mat[0].size();
+	const int totalCols = mat[0].size();
+	const int cols = (numCols < 0 || numCols > totalCols) ? totalCols : numCols;
 	int rank = 0;
 
-	for (int col = 0; col < numCols && rank < numRows; ++col) {
+	for (int col = 0; col < cols && rank < numRows; ++col) {
 		int pivotRow = -1;
 		for (int row = rank; row < numRows; ++row) {
 			if (mat[row][col] == 1) {
@@ -1970,7 +1971,7 @@ GetGf2MatrixRank(H3Matrix mat) {
 			std::swap(mat[rank], mat[pivotRow]);
 			for (int row = rank + 1; row < numRows; ++row) {
 				if (mat[row][col] == 1) {
-					for (int c = col; c < numCols; ++c) {
+					for (int c = col; c < cols; ++c) {
 						mat[row][c] ^= mat[rank][c];
 					}
 				}
@@ -2027,8 +2028,11 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 				continue;
 			}
 
-			// 2. Per-matrix full rank over GF(2)
-			if (GetGf2MatrixRank(matrix) < fullRank) {
+			// 2. Per-matrix full rank over GF(2) on the lowest fullRank columns.
+			// Invertibility of the lowest min(hashWidth, inputWidth) columns implies
+			// full rank on every prefix window w = 1..inputWidth, preventing rank
+			// collapse on small arrays whose upper address bits are always 0.
+			if (GetGf2MatrixRank(matrix, fullRank) < fullRank) {
 				continue;
 			}
 
@@ -2051,20 +2055,19 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 				continue;
 			}
 
-			// TODO: Check low-window rank (e.g. lowest hashWidth columns) so small arrays
-			// whose upper address bits are 0 do not suffer rank collapse on stride-1 accesses.
-
 			matrices.push_back(std::move(matrix));
 			++i;
 		}
 
-		// 3. Stacked matrix full rank over GF(2)
+		// 4. Stacked matrix full rank over GF(2) on the lowest stackedFullRank columns.
+		// Ensures the k hash functions remain maximally independent on every prefix
+		// window w = 1..inputWidth (including small 5-7 bit arrays).
 		H3Matrix stacked;
 		stacked.reserve(numHashFunctions * hashWidth);
 		for (const auto &mat : matrices) {
 			stacked.insert(stacked.end(), mat.begin(), mat.end());
 		}
-		if (GetGf2MatrixRank(std::move(stacked)) < stackedFullRank) {
+		if (GetGf2MatrixRank(std::move(stacked), stackedFullRank) < stackedFullRank) {
 			continue;
 		}
 
