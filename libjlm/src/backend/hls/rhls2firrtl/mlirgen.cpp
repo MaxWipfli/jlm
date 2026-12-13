@@ -8,7 +8,9 @@
 #include <jlm/opt/alias-analyses/Operators.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <random>
+#include <stdexcept>
 
 #ifdef CIRCT
 
@@ -2002,13 +2004,31 @@ GenerateH3HashMatrices(int numHashFunctions, int hashWidth, int inputWidth, uint
 	// Kintex-7 LUT6, while remaining feasible to cover all columns when
 	// inputWidth > 6 * hashWidth.
 	constexpr int kMaxLut6Inputs = 6;
-	const int maxRowWeight = std::max(kMaxLut6Inputs, (inputWidth + hashWidth - 1) / hashWidth);
+	int maxRowWeight = std::max(kMaxLut6Inputs, (inputWidth + hashWidth - 1) / hashWidth);
+	// If hashWidth * maxRowWeight == inputWidth, no-zero-columns forces every column
+	// to have exact weight 1, so XOR(all rows of H_j) == 1...1 for every matrix and
+	// stacked full rank is impossible for numHashFunctions > 1.
+	if (numHashFunctions > 1 && maxRowWeight * hashWidth == inputWidth && maxRowWeight < inputWidth) {
+		++maxRowWeight;
+	}
+
+	const auto startTime = std::chrono::steady_clock::now();
+	constexpr auto kTimeout = std::chrono::seconds(10);
+	uint64_t attempts = 0;
 
 	while (true) {
 		std::vector<H3Matrix> matrices;
 		matrices.reserve(numHashFunctions);
 
 		for (int i = 0; i < numHashFunctions; ) {
+			if ((++attempts & 4095) == 0 &&
+				std::chrono::steady_clock::now() - startTime > kTimeout) {
+				throw std::runtime_error(
+					"GenerateH3HashMatrices timed out after 10s (k=" +
+					std::to_string(numHashFunctions) + ", h=" + std::to_string(hashWidth) +
+					", W=" + std::to_string(inputWidth) + ", maxRowWeight=" +
+					std::to_string(maxRowWeight) + ", seed=" + std::to_string(seed) + ")");
+			}
 			H3Matrix matrix(hashWidth, std::vector<int>(inputWidth, 0));
 			bool rowTooHeavy = false;
 			for (int r = 0; r < hashWidth; ++r) {
